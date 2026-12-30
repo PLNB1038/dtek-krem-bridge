@@ -1,9 +1,25 @@
 #!/usr/bin/env python3
 """DTEK KREM schedule scraper. Runs on a GitHub Actions runner.
 
-Imperva hard-blocks our home ASN, but trusts runner IPs, so the plain
-curl_cffi handshake works here: tiny stub -> cookies -> real page.
-The shutdowns page embeds everything as JS globals:
+The site sits behind Imperva. Besides the normal page it can serve four
+states that are NOT page-format problems, and each of them used to turn
+the run red and spam mail on every bot ping. All of them now end in a
+GREEN soft exit - out/ stays empty, the publish step leaves the data
+branch frozen at the last good file, and the bot falls back on staleness
+(it checks updated_at itself):
+
+1. Imperva IP block: 403 with a ~0.9KB Incapsula page (edet=15,
+   "Request unsuccessful. Incapsula incident ID: ..."). Seen on runner
+   IPs since 2026-12-29 ~18:23 UTC. Retrying does not help - the block
+   is by visitor/IP reputation, not by fingerprint or curl_cffi version.
+2. Imperva challenge stub: 200 with a tiny (<2.5KB) iframe page.
+3. DTEK maintenance stub: 200 page whose body is a global-stub section.
+4. Emergency mode: normal-sized 200 page WITHOUT DisconSchedule globals
+   and with an m-attention popup saying emergency outages were введені -
+   DTEK hides the schedules entirely while they are on (seen KEM+KREM
+   2026-12-29). Only red on real format drift.
+
+The normal page embeds everything as JS globals (format unchanged):
 
     DisconSchedule.preset = {days, sch_names, time_zone, time_type,
                              data: {GPVx.x: {weekday: {hour: status}}},
@@ -12,8 +28,13 @@ The shutdowns page embeds everything as JS globals:
                              update, today}
 
 Output: out/schedule.json (normalized) + raw_preset.json / raw_fact.json.
+
+Optional: set the SCRAPER_PROXY_URL secret/env (http://user:pass@host:port)
+to route all requests through a proxy with a clean IP - e.g. while runner
+IPs are Imperva-blocked. Without it nothing changes.
 """
 import json
+import os
 import re
 import time
 from datetime import datetime, timedelta
@@ -29,22 +50,87 @@ OUT = Path(__file__).resolve().parent / "out"
 OUT.mkdir(exist_ok=True)
 
 
+class SoftSkip(Exception):
+    """Site-side state with no new data: exit green, keep previous files."""
+
+
 def is_stub(html: str) -> bool:
     # The Imperva stub is a tiny ~800-1000 byte iframe page. The real
-    # shutdowns page is ~1MB and itself references Incapsula resources,
-    # so substring checks only make sense on tiny bodies.
+    # shutdowns page is ~1MB (or ~0.4MB in emergency mode) and itself
+    # references Incapsula resources, so substring checks only make
+    # sense on tiny bodies.
     return len(html) < 2500
 
 
+def is_maintenance(html: str) -> bool:
+    # DTEK's own "технічні роботи" page: 200, whole body replaced by a
+    # global-stub section, no schedule data underneath.
+    return 'class="global-stub"' in html
+
+
+def imperva_marks(html: str) -> str:
+    """Short human-readable marks pulled from an Incapsula block body."""
+    m = re.search(r"edet=(\d+)", html)
+    i = re.search(r"incident_id=([\d\-]+)", html)
+    bits = []
+    if m:
+        bits.append(f"edet={m.group(1)}")
+    if i:
+        bits.append(f"incident={i.group(1)}")
+    return " ".join(bits)
+
+
+def emergency_text(html: str):
+    """Popup text when DTEK hid the schedules for emergency outages."""
+    i = html.find('class="m-attention__text"')
+    if i < 0:
+        return None
+    seg = html[i:i + 3000]
+    text = re.sub(r"<[^>]+>|&nbsp;", " ", seg)
+    text = re.sub(r"\s+", " ", text).strip()
+    if re.search(r"введен[оі] екстрен", text, re.I):
+        return text[:200]
+    return None
+
+
 def load_page(s) -> str:
-    """Imperva serves a tiny stub first; the next GET with fresh cookies passes."""
+    """Imperva serves a tiny stub first; the next GET with fresh cookies passes.
+
+    After 3 attempts everything site-side maps to SoftSkip so the run
+    stays green; only unexpected crashes propagate as real errors."""
+    saw_403 = None       # body of a 403 response, if any
+    saw_stub = False     # tiny 200 iframe stub
+    saw_maint = False    # 200 global-stub page
+    saw_err = None       # last transport error
     for delay in (0, 2, 8):
         time.sleep(delay)
-        r = s.get(PAGE, headers={"Accept-Language": AL}, timeout=30)
-        if r.status_code == 200 and not is_stub(r.text):
-            return r.text
-        print(f"stub/blocked: status={r.status_code} len={len(r.text)}", flush=True)
-    raise SystemExit("page still blocked after retries")
+        try:
+            r = s.get(PAGE, headers={"Accept-Language": AL}, timeout=30)
+        except Exception as e:
+            saw_err = f"{type(e).__name__}: {str(e)[:120]}"
+            print(f"fetch error: {saw_err}", flush=True)
+            continue
+        body = r.text
+        if r.status_code == 200 and not is_stub(body) and not is_maintenance(body):
+            return body
+        print(f"stub/blocked: status={r.status_code} len={len(body)} "
+              f"{imperva_marks(body)}", flush=True)
+        if r.status_code == 403:
+            saw_403 = body
+        elif r.status_code == 200 and is_stub(body):
+            saw_stub = True
+        elif r.status_code == 200 and is_maintenance(body):
+            saw_maint = True
+    if saw_403 is not None:
+        raise SoftSkip(
+            f"IMPERVA IP BLOCK ({imperva_marks(saw_403) or '403 on page'}) - "
+            f"runner IP rejected by reputation, retrying soon does not help; "
+            f"consider SCRAPER_PROXY_URL or wait for the block to lift")
+    if saw_maint:
+        raise SoftSkip("DTEK maintenance stub persisting (global-stub)")
+    if saw_stub:
+        raise SoftSkip("imperva challenge stub persisting (200, tiny iframe)")
+    raise SoftSkip(f"page unreachable after retries ({saw_err or 'unknown'})")
 
 
 def extract_js_blob(html: str, name: str):
@@ -80,15 +166,37 @@ def extract_js_blob(html: str, name: str):
 
 
 def main():
-    s = requests.Session(impersonate="chrome")
-    html = load_page(s)
+    proxies = None
+    proxy_url = os.environ.get("SCRAPER_PROXY_URL", "").strip()
+    if proxy_url:
+        proxies = {"http": proxy_url, "https": proxy_url}
+        print("using proxy from SCRAPER_PROXY_URL", flush=True)
+    s = requests.Session(impersonate="chrome", proxies=proxies)
+
+    try:
+        html = load_page(s)
+    except SoftSkip as e:
+        print(f"SOFT SKIP: {e}", flush=True)
+        print("keeping previous data: out/ untouched, data branch frozen, "
+              "bot falls back on staleness", flush=True)
+        return
     print(f"page ok: len={len(html)}", flush=True)
 
     blobs = {}
     for name in ("preset", "fact"):
         raw = extract_js_blob(html, name)
         if not raw:
-            raise SystemExit(f"DisconSchedule.{name} not found in page")
+            # Дані зникли зі сторінки. Якщо це екстрений режим ДТЕК -
+            # зелений вихід; справжній дрейф формату лишається червоним.
+            etext = emergency_text(html)
+            if etext:
+                print(f"SOFT SKIP: DTEK emergency outages - schedules hidden "
+                      f"by DTEK itself ({etext})", flush=True)
+                print("keeping previous data: out/ untouched, data branch "
+                      "frozen, bot falls back on staleness", flush=True)
+                return
+            raise SystemExit(f"DisconSchedule.{name} not found in page "
+                             f"(format drift? emergency popup not found either)")
         blobs[name] = json.loads(raw)
         (OUT / f"raw_{name}.json").write_text(
             json.dumps(blobs[name], ensure_ascii=False, indent=1), encoding="utf-8")

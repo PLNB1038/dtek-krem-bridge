@@ -1,9 +1,15 @@
 name: scrape
 
 # DTEK KREM schedule -> data branch. Imperva blocks home/datacenter ASNs of
-# ours, but lets GitHub runner IPs through, so the scrape must run HERE.
-# Freshness driver: GitHub cron (best-effort). A repo ping via
+# ours, but (usually) lets GitHub runner IPs through, so the scrape must run
+# HERE. Freshness driver: GitHub cron (best-effort). A repo ping via
 # repository_dispatch (event type: scrape) forces an immediate run.
+#
+# scraper.py exits GREEN on site-side states (Imperva 403 IP block, challenge
+# stub, DTEK maintenance, emergency-mode schedule hiding, nightly no-fact
+# window): out/ stays empty or partial, so publish leaves the data branch
+# frozen at the last good file and the bot falls back on staleness. RED is
+# reserved for real format drift.
 on:
   repository_dispatch:
     types: [scrape]
@@ -32,7 +38,12 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      # Опційно: секрет SCRAPER_PROXY_URL (http://user:pass@host:port) -
+      # маршрут через проксі з чистим IP, поки IP раннерів під Imperva-блоком.
+      # Поки секрету немає, змінна порожня і скрейпер працює як завжди.
       - run: python scraper.py
+        env:
+          SCRAPER_PROXY_URL: ${{ secrets.SCRAPER_PROXY_URL }}
 
       - uses: actions/upload-artifact@v4
         if: always()  # артефакт (out/, HTML-дебаг) потрібен і коли скрейп впав
@@ -46,9 +57,9 @@ jobs:
           git config user.name "scraper-bot"
           git config user.email "actions@users.noreply.github.com"
           git checkout -B data
-          #_glob_а_не_список: у нічному вікні scraper м'яко скіпає без
-          # schedule.json (лишає в гілці останній робочий), а raw-файли
-          # пишуться завжди - жорсткий список файлів падав би на відсутньому
-          git add -f out/*.json
+          # add каталогу, а не glob-списку: у soft-skip станах (екстрений
+          # режим, Imperva-блок, нічне вікно) out/ може бути порожнім -
+          # glob "out/*.json" тоді падає на неспівпадінні шляхспека
+          git add -f out/
           git commit -m "schedule $(date -u +'%Y-%m-%d %H:%M UTC')" || echo "no changes"
           git push -f origin data
