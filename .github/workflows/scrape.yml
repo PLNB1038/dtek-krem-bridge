@@ -53,13 +53,20 @@ jobs:
           retention-days: 7
 
       - name: publish data branch
+        # Публікуємо, лише коли є свіжий schedule.json. У soft-skip станах і в
+        # нічному вікні out/ порожній або без schedule.json: без цієї охорони
+        # force-push затер би гілку data деревом main разом з останнім робочим
+        # файлом. Дрифт формату падає вище, до publish крок не доходить.
         run: |
+          if [ ! -f out/schedule.json ]; then
+            echo "no fresh out/schedule.json: data branch untouched (last good file kept)"
+            exit 0
+          fi
           git config user.name "scraper-bot"
           git config user.email "actions@users.noreply.github.com"
           git checkout -B data
-          # add каталогу, а не glob-списку: у soft-skip станах (екстрений
-          # режим, Imperva-блок, нічне вікно) out/ може бути порожнім -
-          # glob "out/*.json" тоді падає на неспівпадінні шляхспека
+          # add каталогу, а не glob-списку: glob "out/*.json" на порожньому out/
+          # падає на неспівпадінні шляхспека
           git add -f out/
           git commit -m "schedule $(date -u +'%Y-%m-%d %H:%M UTC')" || echo "no changes"
           git push -f origin data
