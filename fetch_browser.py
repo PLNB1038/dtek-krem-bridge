@@ -11,12 +11,15 @@ detected and never passes.
 
 Every DTEK_INTERVAL_SEC it loads the page with headful Chrome (persistent
 profile), runs the same processing as scraper.py (out/schedule.json +
-raw_*.json) and publishes out/ to the repo's data branch through the GitHub
-Contents API. The bot reads that branch exactly as before - it needs no
-change. Publishing happens when the schedule changed or as a heartbeat
-(DTEK_HEARTBEAT_SEC) so the bot's 90-min staleness check keeps passing. When
-the branch grows past DTEK_MAX_COMMITS commits it is re-created from the base
-branch, keeping the public repo small.
+raw_*.json) and publishes out/ to the repo's data branch. The bot reads that
+branch exactly as before - it needs no change.
+
+Publishing = one snapshot commit on top of the base branch (main tree +
+the three files), the data ref is moved to it in one atomic force-update
+(Git Data API), the same shape the old Actions force-push produced: the
+branch never grows and there is no moment where out/ is missing. It happens
+when the schedule changed or as a heartbeat (DTEK_HEARTBEAT_SEC) so the
+bot's 90-min staleness check keeps passing.
 
 Environment:
   DTEK_GH_TOKEN_FILE   file with a fine-grained PAT (Contents: read+write on
@@ -24,10 +27,10 @@ Environment:
   DTEK_REPO            default PLNB1038/dtek-krem-bridge
   DTEK_BRANCH          default data          DTEK_BASE_BRANCH  default main
   DTEK_INTERVAL_SEC    default 900           DTEK_HEARTBEAT_SEC default 2700
-  DTEK_MAX_COMMITS     default 300           DTEK_ATTEMPTS default 4
-  DTEK_PROFILE_DIR     default /data/profile (Chrome profile, keep it)
+  DTEK_ATTEMPTS        default 4             DTEK_PROFILE_DIR  default /data/profile
   DTEK_STATE           default /data/state.json
-  DTEK_DRY_RUN=1       fetch and process, publish nothing
+  DTEK_DRY_RUN=1       fetches, processes and builds the commit object, but
+                       does not move the data ref
   DTEK_ONCE=1          one cycle and exit
 """
 import base64
@@ -46,6 +49,8 @@ import scraper
 API = "https://api.github.com"
 FILES = ("schedule.json", "raw_preset.json", "raw_fact.json")
 OUT = scraper.OUT
+REPO = BRANCH = BASE_BRANCH = ""
+HEARTBEAT = 2700.0
 
 
 def env(name: str, default: str) -> str:
@@ -106,59 +111,50 @@ def gh(method: str, path: str, token: str, body=None):
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             raw = r.read()
-            return r.status, (json.loads(raw) if raw else None), dict(r.headers)
+            return r.status, (json.loads(raw) if raw else None)
     except urllib.error.HTTPError as e:
         raw = e.read()
         try:
             data = json.loads(raw) if raw else None
         except ValueError:
             data = {"raw": raw[:200].decode("utf-8", "replace")}
-        return e.code, data, dict(e.headers)
+        return e.code, data
 
 
-def put_file(repo: str, branch: str, path: str, local: Path, token: str, msg: str) -> bool:
-    content = base64.b64encode(local.read_bytes()).decode()
-    for _ in range(2):  # a 409 means someone else moved the file: refetch sha, retry once
-        status, cur, _ = gh("GET", f"/repos/{repo}/contents/{path}?ref={branch}", token)
-        sha = cur.get("sha") if status == 200 and isinstance(cur, dict) else None
-        body = {"message": msg, "content": content, "branch": branch}
-        if sha:
-            body["sha"] = sha
-        status, data, _ = gh("PUT", f"/repos/{repo}/contents/{path}", token, body)
-        if status in (200, 201):
-            return True
-        if status != 409:
-            log(f"PUT {path} failed: {status} {str(data)[:160]}")
-            return False
-    log(f"PUT {path} failed: 409 twice")
-    return False
+def must(status: int, data, what: str) -> dict:
+    if status not in (200, 201):
+        raise RuntimeError(f"{what} failed: {status} {str(data)[:160]}")
+    return data
 
 
-def branch_commits(repo: str, branch: str, token: str) -> int:
-    status, data, headers = gh("GET", f"/repos/{repo}/commits?sha={branch}&per_page=1", token)
-    if status != 200:
-        raise RuntimeError(f"commits list failed: {status} {str(data)[:120]}")
-    last = headers.get("Link", "")
-    if "rel=\"last\"" in last:
-        part = last.split("rel=\"last\"")[0].rsplit("page=", 1)[-1]
-        return int("".join(ch for ch in part if ch.isdigit()) or 1)
-    return max(1, len(data or []))
+def publish_snapshot(token: str, message: str, apply_ref: bool) -> str:
+    """One commit = base branch tree + out/ files; data ref moved atomically.
 
-
-def recreate_branch(repo: str, branch: str, base: str, token: str) -> None:
-    """Data branch history is throwaway: start it again from the base branch."""
-    status, ref, _ = gh("GET", f"/repos/{repo}/git/ref/heads/{base}", token)
-    if status != 200:
-        raise RuntimeError(f"base ref {base} failed: {status}")
-    sha = ref["object"]["sha"]
-    status, _, _ = gh("DELETE", f"/repos/{repo}/git/refs/heads/{branch}", token)
-    if status not in (204, 422):
-        raise RuntimeError(f"delete ref {branch} failed: {status}")
-    status, data, _ = gh("POST", f"/repos/{repo}/git/refs", token,
-                         {"ref": f"refs/heads/{branch}", "sha": sha})
-    if status not in (201, 422):
-        raise RuntimeError(f"create ref {branch} failed: {status} {str(data)[:120]}")
-    log(f"branch {branch} re-created from {base} ({sha[:7]}): history was over the limit")
+    With apply_ref=False everything is built but the ref is left alone (dry
+    run: the dangling commit is simply garbage-collected by GitHub)."""
+    base = must(*gh("GET", f"/repos/{REPO}/git/ref/heads/{BASE_BRANCH}", token), f"ref {BASE_BRANCH}")
+    base_sha = base["object"]["sha"]
+    base_tree = must(*gh("GET", f"/repos/{REPO}/git/commits/{base_sha}", token), "base commit")["tree"]["sha"]
+    tree_items = []
+    for name in FILES:
+        content = base64.b64encode((OUT / name).read_bytes()).decode()
+        blob = must(*gh("POST", f"/repos/{REPO}/git/blobs", token, {"content": content, "encoding": "base64"}),
+                    f"blob {name}")
+        tree_items.append({"path": f"out/{name}", "mode": "100644", "type": "blob", "sha": blob["sha"]})
+    tree = must(*gh("POST", f"/repos/{REPO}/git/trees", token, {"base_tree": base_tree, "tree": tree_items}), "tree")
+    commit = must(*gh("POST", f"/repos/{REPO}/git/commits", token,
+                      {"message": message, "tree": tree["sha"], "parents": [base_sha]}), "commit")
+    if not apply_ref:
+        log(f"DRY RUN: commit {commit['sha'][:7]} built on {BASE_BRANCH} {base_sha[:7]}, ref {BRANCH} not moved")
+        return commit["sha"]
+    path = f"/repos/{REPO}/git/refs/heads/{BRANCH}"
+    status, ref = gh("GET", f"/repos/{REPO}/git/ref/heads/{BRANCH}", token)
+    if status == 200:
+        must(*gh("PATCH", path, token, {"sha": commit["sha"], "force": True}), f"move ref {BRANCH}")
+    else:  # first run: the branch does not exist yet
+        must(*gh("POST", f"/repos/{REPO}/git/refs", token,
+                 {"ref": f"refs/heads/{BRANCH}", "sha": commit["sha"]}), f"create ref {BRANCH}")
+    return commit["sha"]
 
 
 def read_token() -> str:
@@ -197,40 +193,34 @@ def cycle(token: str, dry_run: bool) -> None:
     if why is None:
         log(f"schedule unchanged ({sched['dtek_updated']}), heartbeat in {int(HEARTBEAT - age)} s")
         return
-    if dry_run:
-        log(f"DRY RUN: would publish ({why}) {sched['today_date']} dtek {sched['dtek_updated']}")
-        return
-    repo, branch, base = REPO, BRANCH, BASE_BRANCH
-    if branch_commits(repo, branch, token) > MAX_COMMITS:
-        recreate_branch(repo, branch, base, token)
     msg = f"schedule {sched['today_date']} dtek {sched['dtek_updated']} ({why}, browser fetcher)"
-    if all(put_file(repo, branch, f"out/{name}", OUT / name, token, msg) for name in FILES):
-        state.update(sig=sig, last_publish_ts=time.time(), dtek_updated=sched["dtek_updated"])
+    sha = publish_snapshot(token, msg, apply_ref=not dry_run)
+    if not dry_run:
+        state.update(sig=sig, last_publish_ts=time.time(), dtek_updated=sched["dtek_updated"], sha=sha[:7])
         state_path.write_text(json.dumps(state), encoding="utf-8")
-        log(f"published ({why}): {len(sched['groups'])} groups, dtek {sched['dtek_updated']} -> {repo}:{branch}")
-    else:
-        raise RuntimeError("publish failed, will retry next cycle")
+        log(f"published ({why}): {len(sched['groups'])} groups, dtek {sched['dtek_updated']} -> "
+            f"{REPO}:{BRANCH} {sha[:7]}")
 
 
 def main() -> None:
-    global REPO, BRANCH, BASE_BRANCH, HEARTBEAT, MAX_COMMITS
+    global REPO, BRANCH, BASE_BRANCH, HEARTBEAT
     REPO = env("DTEK_REPO", "PLNB1038/dtek-krem-bridge")
     BRANCH = env("DTEK_BRANCH", "data")
     BASE_BRANCH = env("DTEK_BASE_BRANCH", "main")
     interval = float(env("DTEK_INTERVAL_SEC", "900"))
     HEARTBEAT = float(env("DTEK_HEARTBEAT_SEC", "2700"))
-    MAX_COMMITS = int(env("DTEK_MAX_COMMITS", "300"))
+    once = os.environ.get("DTEK_ONCE", "").strip() == "1"
     dry_run = os.environ.get("DTEK_DRY_RUN", "").strip() == "1"
-    token = "" if dry_run else read_token()
+    token = read_token()  # the dry run builds the commit object, so the token is needed too
     log(f"fetcher start: repo={REPO}:{BRANCH} interval={interval:.0f}s heartbeat={HEARTBEAT:.0f}s "
-        f"dry_run={dry_run} once={os.environ.get('DTEK_ONCE', '').strip() == '1'}")
+        f"dry_run={dry_run} once={once}")
     while True:
         t0 = time.time()
         try:
             cycle(token, dry_run)
         except Exception as e:
             log(f"cycle failed: {type(e).__name__}: {str(e)[:200]}")
-        if os.environ.get("DTEK_ONCE", "").strip() == "1":
+        if once:
             return
         time.sleep(max(30.0, interval - (time.time() - t0)))
 
