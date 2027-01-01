@@ -41,7 +41,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from curl_cffi import requests
+try:
+    from curl_cffi import requests
+except ImportError:  # fetch_browser.py imports this module where curl_cffi is absent
+    requests = None
 
 BASE = "https://www.dtek-krem.com.ua"
 PAGE = f"{BASE}/ua/shutdowns"
@@ -165,23 +168,12 @@ def extract_js_blob(html: str, name: str):
     return None
 
 
-def main():
-    proxies = None
-    proxy_url = os.environ.get("SCRAPER_PROXY_URL", "").strip()
-    if proxy_url:
-        proxies = {"http": proxy_url, "https": proxy_url}
-        print("using proxy from SCRAPER_PROXY_URL", flush=True)
-    s = requests.Session(impersonate="chrome", proxies=proxies)
+def process_html(html: str) -> bool:
+    """Real-page HTML -> out/raw_*.json and out/schedule.json.
 
-    try:
-        html = load_page(s)
-    except SoftSkip as e:
-        print(f"SOFT SKIP: {e}", flush=True)
-        print("keeping previous data: out/ untouched, data branch frozen, "
-              "bot falls back on staleness", flush=True)
-        return
-    print(f"page ok: len={len(html)}", flush=True)
-
+    Returns True when out/schedule.json was written. Site-side states without
+    data (emergency popup, nightly fact window) print why and return False so
+    the previous files stay untouched; format drift still exits non-zero."""
     blobs = {}
     for name in ("preset", "fact"):
         raw = extract_js_blob(html, name)
@@ -194,7 +186,7 @@ def main():
                       f"by DTEK itself ({etext})", flush=True)
                 print("keeping previous data: out/ untouched, data branch "
                       "frozen, bot falls back on staleness", flush=True)
-                return
+                return False
             raise SystemExit(f"DisconSchedule.{name} not found in page "
                              f"(format drift? emergency popup not found either)")
         blobs[name] = json.loads(raw)
@@ -221,7 +213,7 @@ def main():
         # фолбек. Справжній дрейф ламає і preset - той чек вище лишається red.
         print("dtek fact not published yet (nightly window); keeping previous data",
               flush=True)
-        return
+        return False
 
     today_ts = fact.get("today")
     fact_today = (fact.get("data") or {}).get(str(today_ts) if today_ts else "", {})
@@ -255,6 +247,28 @@ def main():
     filled = sum(1 for g in groups.values() if g["fact_today"])
     print(f"schedule.json: {len(groups)} groups, fact today for {filled}, "
           f"dtek_updated={schedule['dtek_updated']}", flush=True)
+    return True
+
+
+def main():
+    if requests is None:
+        raise SystemExit("curl_cffi is not installed (pip install -r requirements.txt)")
+    proxies = None
+    proxy_url = os.environ.get("SCRAPER_PROXY_URL", "").strip()
+    if proxy_url:
+        proxies = {"http": proxy_url, "https": proxy_url}
+        print("using proxy from SCRAPER_PROXY_URL", flush=True)
+    s = requests.Session(impersonate="chrome", proxies=proxies)
+
+    try:
+        html = load_page(s)
+    except SoftSkip as e:
+        print(f"SOFT SKIP: {e}", flush=True)
+        print("keeping previous data: out/ untouched, data branch frozen, "
+              "bot falls back on staleness", flush=True)
+        return
+    print(f"page ok: len={len(html)}", flush=True)
+    process_html(html)
 
 
 if __name__ == "__main__":

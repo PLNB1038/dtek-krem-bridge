@@ -53,3 +53,34 @@ https://raw.githubusercontent.com/PLNB1038/dtek-krem-bridge/data/out/raw_fact.js
 Матриця 29.12 показала: 0.17.1 і 0.18.0 поводяться однаково (блок
 Imperva не залежить від версії/відпечатка), тому оновлення наразі
 безперспективне і лише додає мінну.
+
+## Фетчер із браузером (домашній сервер)
+
+З 29.12.2026 Imperva відсікає IP раннерів GitHub, і `scraper.py` на Actions
+сторінки не бачить. З домашньої мережі сайт пускає лише справжній видимий
+Chrome: перший захід дає заглушку, другий через кілька секунд - нормальну
+сторінку (перевірено 02.01.2027 на мініку під Xvfb, холодний профіль, без
+людини). Headless-режим розпізнається і не проходить.
+
+`fetch_browser.py` робить той самий разбор, що й `scraper.py`, але сторінку
+приходить видимий Chrome, а публікація йде через GitHub Contents API у ту
+саму гілку `data` - ботові нічого міняти не треба. Публікація - коли графік
+змінився або раз на 45 хв (heartbeat, щоб 90-хвилинна перевірка свіжості в
+бота проходила); коли історія гілки перевищує 300 комітів, гілка
+перестворюється з `main`. Поки раннери заблоковані, воркфлоу `scrape`
+вимкнено, щоб не ганяти порожні рани.
+
+Запуск у контейнері з Chrome + Xvfb (образ `google-search`, мінік; код
+репо лежить у `/opt/dtek-fetcher/repo`):
+
+```
+docker run -d --name dtek-fetcher --restart unless-stopped \
+  --shm-size=256m --security-opt apparmor=unconfined -e DISPLAY=:99 \
+  -v /opt/dtek-fetcher:/data \
+  -v /opt/dtek-schedule-bot/bridge_ping_token.txt:/secrets/bridge_ping_token.txt:ro \
+  google-search:latest tini -- sh -c 'mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix && rm -f /tmp/.X99-lock /tmp/.X11-unix/X99; Xvfb :99 -screen 0 1366x900x24 -nolisten tcp & sleep 1; exec python3 /data/repo/fetch_browser.py'
+```
+
+Токен - fine-grained PAT з Contents: read and write на цей репо. Перевірка
+без публікації: `DTEK_DRY_RUN=1 DTEK_ONCE=1`. Офлайн-тест розбору сторінки:
+`python test_scraper.py`.
